@@ -54,6 +54,46 @@ enum UpdateStatus: Equatable {
     case failed(String)
 }
 
+enum ScriptingAdditionState: Equatable {
+    case unknown
+    case notInstalled
+    case installedNotLoaded
+    case loaded
+    case installing
+    case blocked(String)
+    case failed(String)
+
+    var title: String {
+        switch self {
+        case .unknown: return "Checking"
+        case .notInstalled: return "Not installed"
+        case .installedNotLoaded: return "Installed, not loaded"
+        case .loaded: return "Loaded"
+        case .installing: return "Installing…"
+        case .blocked: return "System setup required"
+        case .failed: return "Load failed"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .unknown: return "Checking the system scripting-addition state."
+        case .notInstalled: return "The addition is not present in /Library/ScriptingAdditions."
+        case .installedNotLoaded: return "The addition is installed, but Dock has not loaded it for this session."
+        case .loaded: return "Space creation, focus, movement, and reordering are enabled."
+        case .installing: return "Waiting for macOS administrator authorization."
+        case .blocked(let message), .failed(let message): return message
+        }
+    }
+
+    var needsSetup: Bool {
+        switch self {
+        case .loaded, .installing: return false
+        default: return true
+        }
+    }
+}
+
 struct UpdateInfo: Equatable {
     let version: String
     let releaseURL: URL
@@ -66,9 +106,12 @@ struct YabUIApp: App {
     @StateObject private var model = YabaiModel()
 
     var body: some Scene {
-        WindowGroup {
+        Window("yabUI", id: "main") {
             ContentView()
                 .environmentObject(model)
+                .onOpenURL { url in
+                    model.handleShortcutURL(url)
+                }
                 .frame(minWidth: 860, idealWidth: 900, maxWidth: 1100, minHeight: 560, idealHeight: 620, maxHeight: 780)
         }
         .defaultSize(width: 900, height: 620)
@@ -93,7 +136,6 @@ struct YabUIApp: App {
 }
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case overview = "Overview"
     case workspace = "Workspace"
     case settings = "Settings"
     case activity = "Activity"
@@ -101,7 +143,6 @@ enum AppSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var icon: String {
         switch self {
-        case .overview: return "square.grid.2x2.fill"
         case .workspace: return "rectangle.3.group"
         case .settings: return "slider.horizontal.3"
         case .activity: return "terminal"
@@ -111,7 +152,7 @@ enum AppSection: String, CaseIterable, Identifiable {
 
 struct ContentView: View {
     @EnvironmentObject private var model: YabaiModel
-    @State private var selection: AppSection = .overview
+    @State private var selection: AppSection = .workspace
 
     var body: some View {
         VStack(spacing: 0) {
@@ -121,7 +162,6 @@ struct ContentView: View {
                 LinearGradient(colors: [Color.blue.opacity(0.075), Color.clear], startPoint: .topLeading, endPoint: .bottomTrailing)
                     .ignoresSafeArea()
                 switch selection {
-                case .overview: OverviewView()
                 case .workspace: WorkspaceView()
                 case .settings: SettingsView()
                 case .activity: ActivityView()
@@ -287,6 +327,21 @@ struct OnboardingView: View {
                             Label("No focus changes while you drag a tile", systemImage: "cursorarrow.motionlines")
                             Label("Service state is verified before the UI shows it as ready", systemImage: "checkmark.shield")
                         }
+                        HStack(spacing: 10) {
+                            Button {
+                                model.installScriptingAddition()
+                            } label: {
+                                Label(model.scriptingAdditionState == .installing ? "Installing…" : "Enable space reordering", systemImage: "rectangle.3.group")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(model.scriptingAdditionState == .installing)
+                            Text(model.scriptingAdditionState.title)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(model.scriptingAdditionState == .loaded ? .green : .secondary)
+                        }
+                        Text(model.scriptingAdditionState.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Button {
                             model.applyRecommendedConfiguration()
                         } label: {
@@ -299,7 +354,7 @@ struct OnboardingView: View {
                     OnboardingPage(
                         icon: "checkmark.circle.fill",
                         title: "You’re ready",
-                        message: "Use Overview for a quick read, Workspace for direct manipulation, and the menu-bar surface for fast controls. You can reopen this guide from Settings."
+                        message: "Use Workspace to manage windows and spaces. The menu bar provides the same workspace controls. You can reopen this guide from Settings."
                     ) {
                         HStack(spacing: 8) {
                             Circle()
@@ -363,137 +418,33 @@ struct OnboardingPage<Content: View>: View {
 
 struct StatusSurfaceView: View {
     @EnvironmentObject private var model: YabaiModel
-    @StateObject private var dropCoordinator = WorkspaceDropCoordinator()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(model.isRunning ? Color.green.opacity(0.18) : Color.white.opacity(0.10))
-                    Image(systemName: model.isRunning ? "pause.fill" : "play.fill")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(model.isRunning ? .green : .primary)
-                }
-                .frame(width: 42, height: 42)
-                .overlay(Circle().strokeBorder(model.isRunning ? Color.green.opacity(0.45) : Color.white.opacity(0.16)))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("yabUI")
-                        .font(.headline.weight(.bold))
-                    Text(model.servicePhase.title)
-                        .font(.caption)
-                        .foregroundStyle(model.isRunning ? .green : .secondary)
-                }
-                Spacer()
-                Button { model.refresh() } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help("Refresh workspace")
-            }
-
-            Button {
-                model.toggleService()
-            } label: {
-                Label(model.isRunning ? "Stop Yabai" : "Start Yabai", systemImage: model.isRunning ? "stop.fill" : "play.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(model.servicePhase.isTransitioning)
-
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button { model.restartService() } label: {
-                    Label("Restart", systemImage: "arrow.clockwise")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(model.servicePhase.isTransitioning)
-                Button {
-                    NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first(where: { $0.title == "yabUI" })?.makeKeyAndOrderFront(nil)
-                } label: {
-                    Label("Open app", systemImage: "macwindow")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
+                Circle().fill(model.isRunning ? Color.green : Color.secondary).frame(width: 8, height: 8)
+                Text(model.servicePhase.title).font(.caption.weight(.semibold))
+                Spacer()
+                Button { model.toggleService() } label: {
+                    Image(systemName: model.isRunning ? "stop.fill" : "play.fill")
+                }.help(model.isRunning ? "Stop Yabai" : "Start Yabai")
+                    .disabled(model.servicePhase.isTransitioning)
+                Button { model.restartService() } label: { Image(systemName: "arrow.triangle.2.circlepath") }
+                    .help("Restart Yabai").disabled(model.servicePhase.isTransitioning)
+                Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
+                Button { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) } label: {
+                    Image(systemName: "macwindow")
+                }.help("Open yabUI")
             }
-
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
-            HStack {
-                Text("Live workspace")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text("Drag tiles to move or split")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            StatusSurfaceMapView()
-                .environmentObject(dropCoordinator)
-
-            HStack(spacing: 8) {
-                StatusQuickAction(title: "Balance", icon: "circle.lefthalf.filled") { model.spaceAction("--balance") }
-                StatusQuickAction(title: "Float", icon: "rectangle.on.rectangle") { model.windowAction("--toggle float") }
-                StatusQuickAction(title: "Zoom", icon: "arrow.up.left.and.arrow.down.right") { model.windowAction("--toggle zoom-fullscreen") }
-                StatusQuickAction(title: "Rotate", icon: "rotate.right") { model.spaceAction("--rotate 90") }
-            }
-
-            Divider()
-            HStack {
-                Text("Space controls")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                if let currentSpace = model.currentSpaceIndex {
-                    Text("Space \(currentSpace)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 8) {
-                StatusQuickAction(title: "New space", icon: "plus.rectangle.on.rectangle") {
-                    model.createSpace()
-                }
-                StatusQuickAction(title: "Close space", icon: "minus.rectangle") {
-                    if let currentSpace = model.currentSpaceIndex { model.closeSpace(currentSpace) }
-                }
-                StatusQuickAction(title: "Tile prev", icon: "arrow.left.to.line") {
-                    model.moveFocusedWindowToAdjacentSpace(.previous)
-                }
-                StatusQuickAction(title: "Tile next", icon: "arrow.right.to.line") {
-                    model.moveFocusedWindowToAdjacentSpace(.next)
-                }
-            }
-            HStack(spacing: 8) {
-                StatusQuickAction(title: "Min all", icon: "minus.square") {
-                    model.minimizeAllWindows(in: model.currentSpaceIndex)
-                }
-                StatusQuickAction(title: "Max all", icon: "arrow.up.left.and.arrow.down.right.square") {
-                    model.maximizeAllWindows(in: model.currentSpaceIndex)
-                }
-            }
-
-            if !model.logs.isEmpty, let log = model.logs.first {
-                HStack(spacing: 6) {
-                    Image(systemName: log.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .foregroundStyle(log.success ? .green : .red)
-                    Text(log.command)
-                        .font(.system(size: 10, design: .monospaced))
-                        .lineLimit(1)
-                    Spacer()
-                }
-                .foregroundStyle(.secondary)
-            }
+            WorkspaceView(compact: true)
         }
-        .padding(14)
-        .frame(width: 430)
-        .onPreferenceChange(WorkspaceSpaceFrameKey.self) { frames in
-            dropCoordinator.spaceFrames = frames
-        }
-        .onPreferenceChange(WorkspaceWindowFrameKey.self) { frames in
-            dropCoordinator.windowFrames = frames
-        }
+        .frame(width: min(1100, (NSScreen.main?.visibleFrame.width ?? 1160) - 24),
+               height: min(800, (NSScreen.main?.visibleFrame.height ?? 860) - 24))
+        .task { model.startPolling() }
     }
 }
 
@@ -593,14 +544,26 @@ struct StatusMapSpaceDropZone: View {
                     RoundedRectangle(cornerRadius: 10)
                         .strokeBorder(Color.orange.opacity(0.85), style: StrokeStyle(lineWidth: 1.5, dash: [5]))
                         .padding(2)
+                    .allowsHitTesting(false)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(model.selectedSpaceIndex == space ? Color.blue.opacity(0.12) : .clear)
+            )
+            .overlay {
+                if model.selectedSpaceIndex == space {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.blue.opacity(0.70), lineWidth: 1.5)
                         .allowsHitTesting(false)
                 }
             }
             // Empty space areas are controls too. Keep them below window
-            // tiles so a tile click wins, while the surrounding space
-            // background focuses that space deterministically.
+            // tiles so a tile click wins. Selecting a space is intentionally
+            // non-destructive; the explicit Focus selected action performs
+            // the OS focus change.
             .contentShape(Rectangle())
-            .onTapGesture { model.focusSpace(space) }
+            .onTapGesture { model.selectSpace(space) }
             .zIndex(1)
     }
 }
@@ -868,7 +831,7 @@ struct WindowMapCard: View {
     }
 
     var body: some View {
-        Card(title: "Window map", subtitle: "All visible windows in one live map. Click a tile to focus that window.") {
+        Card(title: "Window map", subtitle: "Click a space to select it for commands. Use Focus selected to enter it; click a window tile to focus that window.") {
             if visibleWindows.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: model.windows.isEmpty ? "square.grid.2x2" : "eye.slash")
@@ -888,6 +851,12 @@ struct WindowMapCard: View {
                             .fill(Color.black.opacity(0.16))
                         UnifiedMapGridBackground()
                             .clipShape(RoundedRectangle(cornerRadius: 13))
+
+                        ForEach(mapGeometry.spaceRects.keys.sorted(), id: \.self) { space in
+                            if let rect = mapGeometry.spaceRects[space] {
+                                OverviewSpaceSelectionZone(space: space, rect: rect)
+                            }
+                        }
 
                         ForEach(mapGeometry.spaceLabels.keys.sorted(), id: \.self) { space in
                             if let labelRect = mapGeometry.spaceLabels[space] {
@@ -925,8 +894,52 @@ struct WindowMapCard: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    Image(systemName: model.selectedSpaceIndex == nil ? "circle" : "checkmark.circle.fill")
+                        .foregroundStyle(model.selectedSpaceIndex == nil ? Color.secondary : Color.blue)
+                    if let selectedSpace = model.commandSpaceIndex {
+                        Text("Space \(selectedSpace) selected for commands")
+                    } else {
+                        Text("Select a space to target commands")
+                    }
+                    Spacer()
+                    Button("Focus selected") {
+                        if let selectedSpace = model.commandSpaceIndex {
+                            model.focusSpace(selectedSpace)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.commandSpaceIndex == nil)
+                }
+                .font(.caption)
             }
         }
+    }
+}
+
+struct OverviewSpaceSelectionZone: View {
+    @EnvironmentObject private var model: YabaiModel
+    let space: Int
+    let rect: CGRect
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 9)
+            .fill(model.selectedSpaceIndex == space ? Color.blue.opacity(0.13) : .clear)
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(
+                        model.selectedSpaceIndex == space ? Color.blue.opacity(0.72) : Color.white.opacity(0.08),
+                        lineWidth: model.selectedSpaceIndex == space ? 1.5 : 1
+                    )
+            }
+            .frame(width: rect.width, height: rect.height)
+            .position(x: rect.midX, y: rect.midY)
+            .contentShape(Rectangle())
+            .onTapGesture { model.selectSpace(space) }
+            .zIndex(1)
+            .help("Select Space \(space)")
     }
 }
 
@@ -972,6 +985,7 @@ struct UnifiedOverviewWindowTile: View {
         }
         .buttonStyle(.plain)
         .position(x: rect.midX, y: rect.midY)
+        .zIndex(2)
         .help("Focus \(window.app.isEmpty ? "window" : window.app): \(window.title.isEmpty ? "Untitled" : window.title)")
     }
 }
@@ -1176,6 +1190,93 @@ struct FloatingWindowStrip: View {
     }
 }
 
+// Compact items use the same drag coordinator as the workspace tiles.
+struct WorkspaceWindowStrip: View {
+    @EnvironmentObject private var model: YabaiModel
+    @EnvironmentObject private var dropCoordinator: WorkspaceDropCoordinator
+    let windows: [YabaiWindow]
+    let spaceID: Int
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Image(systemName: "minus.square").foregroundStyle(.orange)
+                if windows.isEmpty { Text("Drop to minimize").foregroundStyle(.secondary) }
+                ForEach(windows) { window in
+                    WorkspaceStripItem(window: window)
+                }
+            }.font(.caption2)
+        }
+        .padding(.horizontal, 7).padding(.vertical, 4)
+        .background(Color.orange.opacity(0.12), in: Capsule())
+        .overlay(Capsule().strokeBorder(dropCoordinator.minimizeTarget == spaceID ? Color.orange : Color.orange.opacity(0.25), lineWidth: dropCoordinator.minimizeTarget == spaceID ? 2 : 1))
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: WorkspaceStripFrameKey.self, value: [spaceID: proxy.frame(in: .global)])
+        })
+    }
+}
+
+struct WorkspaceStripItem: View {
+    @EnvironmentObject private var model: YabaiModel
+    @EnvironmentObject private var dropCoordinator: WorkspaceDropCoordinator
+    let window: YabaiWindow
+    @State private var offset = CGSize.zero
+    @State private var dragged = false
+
+    var body: some View {
+        AppIconView(appName: window.app.isEmpty ? "Unknown app" : window.app, size: 20)
+            .overlay(alignment: .bottomTrailing) {
+                if window.isMinimized {
+                    Image(systemName: "minus.circle.fill").font(.system(size: 9)).foregroundStyle(.orange)
+                }
+            }
+            .contentShape(Rectangle())
+            .offset(offset).zIndex(offset == .zero ? 0 : 20)
+            .help("\(window.app) — \(window.title). Drag to restore or move.")
+            .onTapGesture { if !dragged && window.isMinimized { model.restoreAndMoveWindow(window.id, toSpace: window.space) } }
+            .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                .onChanged { value in
+                    dragged = true; offset = value.translation
+                    dropCoordinator.updatePreview(for: WorkspaceDragItem(kind: "window", id: window.id), at: value.location, model: model)
+                }
+                .onEnded { value in
+                    dropCoordinator.handleDrop(WorkspaceDragItem(kind: "window", id: window.id), at: value.location, model: model)
+                    offset = .zero
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { dragged = false }
+                })
+    }
+}
+
+struct WindowDropGuide: View {
+    let rect: CGRect
+    let intent: WindowDropIntent?
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            // The lines follow the actual 25% hit-test boundaries.
+            Path { path in
+                for x in [rect.width * 0.25, rect.width * 0.75] {
+                    path.move(to: CGPoint(x: x, y: 0)); path.addLine(to: CGPoint(x: x, y: rect.height))
+                }
+                for y in [rect.height * 0.25, rect.height * 0.75] {
+                    path.move(to: CGPoint(x: rect.width * 0.25, y: y)); path.addLine(to: CGPoint(x: rect.width * 0.75, y: y))
+                }
+            }.stroke(Color.white.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            if let intent {
+                let preview = intent.previewRect(in: CGSize(width: rect.width, height: rect.height))
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color.orange.opacity(0.38))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.orange, lineWidth: 2))
+                    .overlay(Text(intent.label).font(.caption2.bold()).foregroundStyle(.white).shadow(radius: 2))
+                    .frame(width: preview.width, height: preview.height)
+                    .position(x: preview.midX, y: preview.midY)
+            }
+        }
+        .frame(width: rect.width, height: rect.height)
+        .position(x: rect.midX, y: rect.midY)
+    }
+}
+
 struct WindowTile: View {
     let window: YabaiWindow
     let bounds: WindowMapBounds
@@ -1247,11 +1348,12 @@ struct ActionButton: View {
 }
 
 struct WorkspaceView: View {
+    var compact = false
     @EnvironmentObject private var model: YabaiModel
     @StateObject private var dropCoordinator = WorkspaceDropCoordinator()
 
     private var spaceReorderNeedsScriptingAddition: Bool {
-        model.spaceReorderUnavailable || model.logs.contains {
+        model.scriptingAdditionState.needsSetup || model.spaceReorderUnavailable || model.logs.contains {
             !$0.success && $0.command.contains("yabai -m space") && ($0.command.contains("--move") || $0.command.contains("--swap"))
         }
     }
@@ -1262,28 +1364,42 @@ struct WorkspaceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader(title: "Workspace", subtitle: "Displays, spaces, and windows in one actionable hierarchy.")
+            if !compact {
+                HStack(spacing: 8) {
+                    Circle().fill(model.isRunning ? Color.green : Color.secondary).frame(width: 8, height: 8)
+                    Text(model.servicePhase.title).font(.caption.weight(.semibold))
+                    Button(model.isRunning ? "Stop" : "Start") { model.toggleService() }
+                        .disabled(model.servicePhase.isTransitioning)
+                    Button { model.restartService() } label: { Image(systemName: "arrow.triangle.2.circlepath") }
+                        .help("Restart Yabai").disabled(model.servicePhase.isTransitioning)
+                    Spacer()
+                    Button("Balance") { model.spaceAction("--balance") }
+                    Button("Float") { model.windowAction("--toggle float") }
+                    Button("Zoom") { model.windowAction("--toggle zoom-fullscreen") }
+                }
+                .controlSize(.small)
+            }
             if model.shouldShowWarning, let dataError = model.dataError {
                 DataStatusBanner(message: dataError)
             }
-            if spaceReorderNeedsScriptingAddition {
-                DataStatusBanner(title: "Space reordering needs setup", message: "Yabai's scripting addition is not loaded. Window moves still work; enable it and retry the drop.")
+            if spaceReorderNeedsScriptingAddition && !compact {
+                DataStatusBanner(title: "Space reordering needs setup", message: "The scripting addition is not loaded. Open Settings → Space reordering, enable it, then retry the drop.")
             }
             if displayIndices.isEmpty {
                 ContentUnavailableView("No workspace data", systemImage: "rectangle.3.group", description: Text(model.isRunning ? "Yabai returned no display or space records." : "Start Yabai to inspect your workspace."))
                 Spacer()
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 14) {
+                ScrollView(.vertical, showsIndicators: !compact) {
+                    VStack(spacing: compact ? 8 : 14) {
                         ForEach(displayIndices, id: \.self) { displayIndex in
-                            WorkspaceDisplayBoard(displayIndex: displayIndex)
+                            WorkspaceDisplayBoard(displayIndex: displayIndex, compact: compact)
                         }
                     }
                     .padding(.bottom, 8)
                 }
             }
         }
-        .padding(20)
+        .padding(compact ? 10 : 12)
         .environmentObject(dropCoordinator)
         .onPreferenceChange(WorkspaceSpaceFrameKey.self) { frames in
             dropCoordinator.spaceFrames = frames
@@ -1291,12 +1407,16 @@ struct WorkspaceView: View {
         .onPreferenceChange(WorkspaceWindowFrameKey.self) { frames in
             dropCoordinator.windowFrames = frames
         }
+        .onPreferenceChange(WorkspaceStripFrameKey.self) { frames in
+            dropCoordinator.stripFrames = frames
+        }
     }
 }
 
 struct WorkspaceDisplayBoard: View {
     @EnvironmentObject private var model: YabaiModel
     let displayIndex: Int
+    var compact = false
     @State private var isDropTargeted = false
 
     private var spaces: [YabaiSpace] {
@@ -1307,17 +1427,20 @@ struct WorkspaceDisplayBoard: View {
         model.displays.first(where: { $0.index == displayIndex })?.frame
     }
 
-    private var spaceTileHeight: CGFloat { 248 }
+    private var spaceTileHeight: CGFloat { 298 }
+    private var compactGridHeight: CGFloat {
+        let panelWidth = min(1100, (NSScreen.main?.visibleFrame.width ?? 1160) - 24)
+        let available = max(1, panelWidth - 40)
+        let columns = max(1, Int((available + 8) / 240))
+        let rows = (spaces.count + columns - 1) / columns
+        return CGFloat(rows) * 218 + CGFloat(max(0, rows - 1)) * 8
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 9) {
                 Image(systemName: "display.2").foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Display \(displayIndex)").font(.headline)
-                    Text("Drag spaces between displays or windows onto a space")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                Text("Display \(displayIndex)").font(.subheadline.weight(.semibold))
                 Spacer()
                 Button {
                     model.createSpace(onDisplay: displayIndex)
@@ -1330,30 +1453,39 @@ struct WorkspaceDisplayBoard: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(spaces) { space in
-                        WorkspaceSpaceTile(space: space, displayIndex: displayIndex, displayFrame: displayFrame, tileHeight: spaceTileHeight)
-                    }
-                    RoundedRectangle(cornerRadius: 13)
-                        .strokeBorder(isDropTargeted ? Color.blue : Color.white.opacity(0.16), style: StrokeStyle(lineWidth: 1.5, dash: [6]))
-                        .frame(width: 118, height: spaceTileHeight)
-                        .overlay {
-                            VStack(spacing: 7) {
-                                Image(systemName: "rectangle.3.group.badge.plus")
-                                    .font(.title2)
-                                Text("Drop a space here")
-                                    .font(.caption.weight(.semibold))
-                                    .multilineTextAlignment(.center)
+            if compact {
+                GeometryReader { geometry in
+                    let columns = max(1, Int((geometry.size.width + 8) / 240))
+                    let width = (geometry.size.width - CGFloat(columns - 1) * 8) / CGFloat(columns)
+                    Grid(alignment: .topLeading, horizontalSpacing: 8, verticalSpacing: 8) {
+                        ForEach(0..<((spaces.count + columns - 1) / columns), id: \.self) { row in
+                            GridRow {
+                                ForEach(0..<columns, id: \.self) { column in
+                                    let index = row * columns + column
+                                    if index < spaces.count {
+                                        WorkspaceSpaceTile(space: spaces[index], displayIndex: displayIndex, displayFrame: displayFrame,
+                                                           tileHeight: 218, tileWidth: width, compact: true)
+                                    } else {
+                                        Color.clear.frame(width: width, height: 218)
+                                    }
+                                }
                             }
-                            .foregroundStyle(.secondary)
-                            .padding(12)
                         }
+                    }
                 }
-                .padding(.vertical, 2)
+                .frame(height: compactGridHeight)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(spaces) { space in
+                            WorkspaceSpaceTile(space: space, displayIndex: displayIndex, displayFrame: displayFrame, tileHeight: spaceTileHeight)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
             }
         }
-        .padding(15)
+        .padding(10)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(isDropTargeted ? Color.blue.opacity(0.7) : Color.white.opacity(0.08), lineWidth: isDropTargeted ? 2 : 1))
         .onDrop(of: WorkspaceDragItem.acceptedTypes, isTargeted: $isDropTargeted) { providers, _ in
@@ -1380,8 +1512,11 @@ struct WorkspaceSpaceTile: View {
     let displayIndex: Int
     let displayFrame: YabaiFrame?
     let tileHeight: CGFloat
+    var tileWidth: CGFloat = 340
+    var compact = false
     @State private var isDropTargeted = false
     @State private var spaceDragOffset = CGSize.zero
+    @State private var didDragSpace = false
 
     private var allWindows: [YabaiWindow] {
         model.windows.filter { $0.space == space.index }
@@ -1399,6 +1534,10 @@ struct WorkspaceSpaceTile: View {
         windows.filter { $0.isOverlayWindow }
     }
 
+    private var minimizedWindows: [YabaiWindow] {
+        allWindows.filter { $0.isMinimized }
+    }
+
     private var minimizedCount: Int {
         allWindows.filter { $0.isMinimized || $0.isHidden }.count
     }
@@ -1412,157 +1551,198 @@ struct WorkspaceSpaceTile: View {
     }
 
     private var mapHeight: CGFloat {
-        guard let displayFrame else { return 112 }
+        guard let displayFrame else { return compact ? 118 : 190 }
         let aspect = max(displayFrame.w / max(displayFrame.h, 1), 1)
-        return max(104, min(138, 200 / aspect))
+        if compact { return max(90, min(105, (tileWidth - 20) / aspect)) }
+        return max(160, min(205, 320 / aspect))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: space.isFocused ? "circle.inset.filled" : "circle")
-                    .foregroundStyle(space.isFocused ? .blue : .secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(space.label.isEmpty ? "Space \(space.index)" : space.label)
-                        .font(.subheadline.weight(.bold))
-                    Text("\(windowSummary) · \(space.layout)")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if space.isFocused { Text("●").font(.caption2).foregroundStyle(.blue) }
+        cardContent
+            .padding(compact ? 8 : 10)
+            .frame(width: tileWidth, height: tileHeight)
+            .background(cardBackground)
+            .overlay(cardBorder)
+            .overlay(spaceDropPreview)
+            .background(SpaceFrameReporter(spaceID: space.index))
+            .onDrop(of: WorkspaceDragItem.acceptedTypes, isTargeted: $isDropTargeted) { providers, _ in
+                handleDrop(providers)
             }
-            .contentShape(Rectangle())
-            .onTapGesture { model.focusSpace(space.index) }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 8, coordinateSpace: .global)
-                    .onChanged { value in
-                        spaceDragOffset = value.translation
-                        dropCoordinator.updatePreview(for: WorkspaceDragItem(kind: "space", id: space.index), at: value.location, model: model)
-                    }
-                    .onEnded { value in
-                        dropCoordinator.handleDrop(WorkspaceDragItem(kind: "space", id: space.index), at: value.location, model: model)
-                        spaceDragOffset = .zero
-                    }
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+            spaceHeader
+
+            floatingWindowStrip
+            workspaceMap
+            spaceControls
+        }
+    }
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 13)
+            .fill(space.isFocused ? Color.blue.opacity(0.13) : Color.white.opacity(0.045))
+    }
+
+    private var cardBorder: some View {
+            RoundedRectangle(cornerRadius: 13)
+                .strokeBorder(
+                space.isFocused ? Color.blue.opacity(0.55) : Color.white.opacity(0.10),
+                lineWidth: space.isFocused ? 1.5 : 1
             )
-            .offset(spaceDragOffset)
+    }
 
-            Group {
-                if !floatingWindows.isEmpty {
-                    FloatingWindowStrip(windows: floatingWindows)
-                } else {
-                    Color.clear
-                }
-            }
+    private var floatingWindowStrip: some View {
+        WorkspaceWindowStrip(windows: floatingWindows + minimizedWindows, spaceID: space.index)
             .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+    }
 
-            GeometryReader { geometry in
-                let bounds = WindowMapBounds(windows: tiledWindows, displayFrame: displayFrame)
-                let mapFrame = geometry.frame(in: .global)
-                ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.black.opacity(0.15))
-                    if tiledWindows.isEmpty {
-                        VStack(spacing: 4) {
-                            Image(systemName: windows.isEmpty ? (minimizedCount > 0 ? "eye.slash" : "rectangle.dashed") : "rectangle.on.rectangle")
-                            if windows.isEmpty && minimizedCount > 0 {
-                                Text("\(minimizedCount) minimized")
-                                    .font(.caption2)
-                            } else if !floatingWindows.isEmpty {
-                                Text("Floating windows shown above")
-                                    .font(.caption2)
-                            }
-                        }
-                        .foregroundStyle(.secondary.opacity(0.65))
-                        .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                    } else {
-                        ForEach(tiledWindows) { window in
-                            ZStack {
-                                WorkspaceWindowTile(window: window, bounds: bounds, canvasSize: geometry.size)
-                                if let localRect = WindowTileLayout.rect(window: window, bounds: bounds, canvasSize: geometry.size) {
-                                    WindowFrameReporter(windowID: window.id, rect: CGRect(
-                                        x: mapFrame.minX + localRect.minX,
-                                        y: mapFrame.minY + localRect.minY,
-                                        width: localRect.width,
-                                        height: localRect.height
-                                    ))
-                                }
-                            }
+    private var workspaceMap: some View {
+        GeometryReader { geometry in
+            let bounds = WindowMapBounds(windows: tiledWindows, displayFrame: displayFrame)
+            let mapFrame = geometry.frame(in: .global)
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.black.opacity(0.15))
+                if tiledWindows.isEmpty {
+                    VStack(spacing: 4) {
+                        Image(systemName: windows.isEmpty ? (minimizedCount > 0 ? "eye.slash" : "rectangle.dashed") : "rectangle.on.rectangle")
+                        if windows.isEmpty && minimizedCount > 0 {
+                            Text("\(minimizedCount) minimized")
+                                .font(.caption2)
+                        } else if !floatingWindows.isEmpty {
+                            Text("Floating windows shown above")
+                                .font(.caption2)
                         }
                     }
+                    .foregroundStyle(.secondary.opacity(0.65))
+                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+                } else {
+                    ForEach(tiledWindows) { window in
+                        ZStack {
+                            WorkspaceWindowTile(window: window, bounds: bounds, canvasSize: geometry.size)
+                            if let localRect = WindowTileLayout.rect(window: window, bounds: bounds, canvasSize: geometry.size),
+                               dropCoordinator.draggedWindowID != nil, dropCoordinator.draggedWindowID != window.id {
+                                WindowDropGuide(rect: localRect, intent: dropCoordinator.intent(for: window.id))
+                                    .allowsHitTesting(false)
+                            }
+                            if let localRect = WindowTileLayout.rect(window: window, bounds: bounds, canvasSize: geometry.size) {
+                                WindowFrameReporter(windowID: window.id, rect: CGRect(
+                                    x: mapFrame.minX + localRect.minX,
+                                    y: mapFrame.minY + localRect.minY,
+                                    width: localRect.width,
+                                    height: localRect.height
+                                ))
+                            }
+                        }
+                    }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            .frame(height: mapHeight)
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isDropTargeted ? Color.blue : Color.white.opacity(0.10), lineWidth: isDropTargeted ? 2 : 1))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .frame(height: mapHeight)
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isDropTargeted ? Color.blue : Color.white.opacity(0.10), lineWidth: isDropTargeted ? 2 : 1))
+    }
 
-            HStack(spacing: 6) {
-                Button { model.spaceCommand(space.index, ["--balance"]) } label: { Image(systemName: "circle.lefthalf.filled") }
-                    .help("Rebalance space")
-                Button { model.spaceCommand(space.index, ["--rotate", "90"]) } label: { Image(systemName: "rotate.right") }
-                    .help("Rotate layout")
-                Menu {
-                    Button("New space on Display \(displayIndex)") {
-                        model.createSpace(onDisplay: displayIndex)
-                    }
-                    Divider()
-                    Button("Move focused tile to previous space") {
-                        model.moveFocusedWindowToAdjacentSpace(.previous)
-                    }
-                    .disabled(model.adjacentSpaceIndex(from: space.index, direction: .previous) == nil)
-                    Button("Move focused tile to next space") {
-                        model.moveFocusedWindowToAdjacentSpace(.next)
-                    }
-                    .disabled(model.adjacentSpaceIndex(from: space.index, direction: .next) == nil)
-                    Divider()
-                    Button("Minimize all windows") {
-                        model.minimizeAllWindows(in: space.index)
-                    }
-                    Button("Maximize all windows") {
-                        model.maximizeAllWindows(in: space.index)
-                    }
-                    Divider()
-                    Button("Close Space \(space.index)", role: .destructive) {
-                        model.closeSpace(space.index)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+    private var spaceControls: some View {
+        HStack(spacing: 6) {
+            Button { model.spaceCommand(space.index, ["--balance"]) } label: { Image(systemName: "circle.lefthalf.filled") }
+                .help("Rebalance space")
+            Button { model.spaceCommand(space.index, ["--rotate", "90"]) } label: { Image(systemName: "rotate.right") }
+                .help("Rotate layout")
+            Menu {
+                Button("New space on Display \(displayIndex)") {
+                    model.createSpace(onDisplay: displayIndex)
                 }
-                .help("Space actions")
-                Spacer()
-                Button("Focus") { model.focusSpace(space.index) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(10)
-        .frame(width: 220, height: tileHeight)
-        .background(space.isFocused ? Color.blue.opacity(0.13) : Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(space.isFocused ? Color.blue.opacity(0.55) : Color.white.opacity(0.10), lineWidth: space.isFocused ? 1.5 : 1))
-        .overlay {
-            if case .space(let targetID, let after) = dropCoordinator.activePreview, targetID == space.index {
-                RoundedRectangle(cornerRadius: 13)
-                    .strokeBorder(Color.orange, lineWidth: 2)
-                    .overlay(alignment: after ? .trailing : .leading) {
-                        Capsule()
-                            .fill(Color.orange)
-                            .frame(width: 3)
-                            .padding(.vertical, 8)
-                    }
-            }
-        }
-        .background(GeometryReader { proxy in
-            Color.clear.preference(key: WorkspaceSpaceFrameKey.self, value: [space.index: proxy.frame(in: .global)])
-        })
-        .onDrop(of: WorkspaceDragItem.acceptedTypes, isTargeted: $isDropTargeted) { providers, _ in
-            guard let provider = providers.first else { return false }
-            WorkspaceDragItem.decode(provider) { item in
-                guard let item else { return }
-                Task { @MainActor in
-                    model.handleWorkspaceDrop(item, targetSpace: space.index, targetDisplay: displayIndex)
+                Divider()
+                Button("Move focused tile to previous space") {
+                    model.moveFocusedWindowToAdjacentSpace(.previous)
                 }
+                .disabled(model.adjacentSpaceIndex(from: space.index, direction: .previous) == nil)
+                Button("Move focused tile to next space") {
+                    model.moveFocusedWindowToAdjacentSpace(.next)
+                }
+                .disabled(model.adjacentSpaceIndex(from: space.index, direction: .next) == nil)
+                Divider()
+                Button("Minimize all windows") {
+                    model.minimizeAllWindows(in: space.index)
+                }
+                Button("Maximize all windows") {
+                    model.maximizeAllWindows(in: space.index)
+                }
+                Divider()
+                Button("Close Space \(space.index)", role: .destructive) {
+                    model.closeSpace(space.index)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
-            return true
+            .help("Space actions")
+            Spacer()
+            Button("Focus") { model.focusSpace(space.index) }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private var spaceHeader: some View {
+        HStack(spacing: 7) {
+            Image(systemName: space.isFocused ? "circle.inset.filled" : "circle")
+                .foregroundStyle(space.isFocused ? .blue : .secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(space.label.isEmpty ? "Space \(space.index)" : space.label)
+                    .font(.subheadline.weight(.bold))
+                Text("\(windowSummary) · \(space.layout)")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                .onChanged { value in
+                    didDragSpace = true
+                    spaceDragOffset = value.translation
+                    dropCoordinator.updatePreview(for: WorkspaceDragItem(kind: "space", id: space.index), at: value.location, model: model)
+                }
+                .onEnded { value in
+                    dropCoordinator.handleDrop(WorkspaceDragItem(kind: "space", id: space.index), at: value.location, model: model)
+                    spaceDragOffset = .zero
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        didDragSpace = false
+                    }
+                }
+        )
+        .opacity(spaceDragOffset == .zero ? 1 : 0.78)
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        let targetSpace = space.index
+        let targetDisplay = displayIndex
+        WorkspaceDragItem.decode(provider) { item in
+            guard let item else { return }
+            Task { @MainActor in
+                model.handleWorkspaceDrop(item, targetSpace: targetSpace, targetDisplay: targetDisplay)
+            }
+        }
+        return true
+    }
+
+    @ViewBuilder
+    private var spaceDropPreview: some View {
+        if case .space(let targetID, let after) = dropCoordinator.activePreview, targetID == space.index {
+            RoundedRectangle(cornerRadius: 13)
+                .strokeBorder(Color.orange, lineWidth: 2)
+                .overlay(alignment: after ? .trailing : .leading) {
+                    Capsule()
+                        .fill(Color.orange)
+                        .frame(width: 4)
+                        .shadow(color: .orange.opacity(0.75), radius: 5)
+                        .padding(.vertical, 6)
+                }
         }
     }
 }
@@ -1580,19 +1760,6 @@ struct WorkspaceWindowTile: View {
         WindowTile(window: window, bounds: bounds, canvasSize: canvasSize)
             .offset(dragOffset)
             .zIndex(dragOffset == .zero ? 0 : 20)
-            .overlay {
-                if case .window(let targetID, let intent) = dropCoordinator.activePreview, targetID == window.id {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.orange.opacity(intent == .center ? 0.22 : 0.12))
-                        .overlay {
-                            Text(intent.label)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white)
-                                .shadow(radius: 2)
-                        }
-                        .allowsHitTesting(false)
-                }
-            }
             .onTapGesture {
                 guard !didDrag else { return }
                 model.focusWindow(window.id)
@@ -1706,7 +1873,7 @@ struct WorkspaceSpaceSection: View {
                 }
                 Spacer()
                 if space.isFocused {
-                    Text("Focused").font(.caption2.weight(.semibold)).foregroundStyle(.blue)
+                    Text("Focused").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                 }
                 Button("Focus") { model.focusSpace(space.index) }
                     .buttonStyle(.bordered)
@@ -1829,7 +1996,7 @@ struct SpacesView: View {
     @EnvironmentObject private var model: YabaiModel
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            PageHeader(title: "Spaces & displays", subtitle: "See your desktops and jump between them.")
+            PageHeader(title: "Spaces & displays", subtitle: "Select a space for commands, then use Focus when you want to enter it.")
             if model.shouldShowWarning, let dataError = model.dataError {
                 DataStatusBanner(message: dataError)
             }
@@ -1840,33 +2007,57 @@ struct SpacesView: View {
                 ScrollView {
                     LazyVStack(spacing: 12) {
                         ForEach(model.spaces) { space in
-                            HStack(spacing: 16) {
-                                Text("\(space.index)").font(.title2.weight(.bold)).foregroundStyle(space.isFocused ? .blue : .secondary).frame(width: 36)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(space.label.isEmpty ? "Space \(space.index)" : space.label).font(.headline)
-                                    Text("Display \(space.display)  ·  \(space.windowCount) windows  ·  \(space.layout)").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if space.isFocused { Text("Focused").font(.caption.weight(.semibold)).foregroundStyle(.blue) }
-                                if space.isFocused {
-                                    Button("Focused") { }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                        .disabled(true)
-                                } else {
-                                    Button("Focus") { model.focusSpace(space.index) }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                }
-                            }
-                            .padding(16)
-                            .background(space.isFocused ? Color.blue.opacity(0.10) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+                            SpaceListRow(space: space)
                         }
                     }
                 }
             }
         }
         .padding(30)
+    }
+}
+
+struct SpaceListRow: View {
+    @EnvironmentObject private var model: YabaiModel
+    let space: YabaiSpace
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Button {
+                model.selectSpace(space.index)
+            } label: {
+                Text("\(space.index)")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(model.selectedSpaceIndex == space.index || space.isFocused ? .blue : .secondary)
+                    .frame(width: 36)
+            }
+            .buttonStyle(.plain)
+            .help("Select Space \(space.index)")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(space.label.isEmpty ? "Space \(space.index)" : space.label).font(.headline)
+                Text("Display \(space.display)  ·  \(space.windowCount) windows  ·  \(space.layout)").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if model.selectedSpaceIndex == space.index {
+                Text("Selected").font(.caption.weight(.semibold)).foregroundStyle(.blue)
+            } else if space.isFocused {
+                Text("Focused").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            Button("Focus") { model.focusSpace(space.index) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(16)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectSpace(space.index) }
+        .background(
+            model.selectedSpaceIndex == space.index ? Color.blue.opacity(0.15) : (space.isFocused ? Color.blue.opacity(0.10) : Color.primary.opacity(0.045)),
+            in: RoundedRectangle(cornerRadius: 12)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(model.selectedSpaceIndex == space.index ? Color.blue.opacity(0.70) : .clear, lineWidth: 1)
+        )
     }
 }
 
@@ -1950,16 +2141,51 @@ struct SettingsView: View {
                 TextField("Normal window opacity", text: stringBinding("normal_window_opacity", get: { model.settings.normalWindowOpacity }))
             }
             Section("Keyboard shortcuts") {
-                Text("yabUI can install a managed shortcut block in ~/.config/skhd/skhdrc. Existing user bindings are preserved.")
+                Text("Edit ~/.config/skhd/skhdrc in a text editor, then apply the managed bindings and reload skhd. Existing user bindings outside yabUI's block are preserved.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button {
-                    model.installKeyboardShortcuts()
-                } label: {
-                    Label("Install / update keyboard shortcuts", systemImage: "keyboard")
+                HStack(spacing: 8) {
+                    Button {
+                        model.openKeyboardShortcutsFile()
+                    } label: {
+                        Label("Open skhdrc", systemImage: "doc.text")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        model.installKeyboardShortcuts()
+                    } label: {
+                        Label("Apply changes", systemImage: "arrow.down.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        model.checkShortcutDaemon()
+                    } label: {
+                        Label("Check", systemImage: "stethoscope")
+                    }
+                    .buttonStyle(.bordered)
                 }
+                Text("Workflow: Open skhdrc → edit → Apply changes.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("Built-in fallback is active while yabUI is running if skhd cannot capture global keys.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("If skhd reports running but system-wide keys do nothing, add /opt/homebrew/bin/skhd to Privacy & Security → Accessibility, then Apply changes.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button("Open Accessibility settings") {
+                    model.openAccessibilitySettings()
+                }
+                .buttonStyle(.borderless)
                 if let shortcutStatus = model.shortcutStatus {
                     Text(shortcutStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let shortcutDaemonStatus = model.shortcutDaemonStatus {
+                    Label(shortcutDaemonStatus, systemImage: "bolt.horizontal.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1968,7 +2194,27 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section("Space reordering") {
-                Label("Dragging spaces uses Yabai's scripting addition. It must be loaded for macOS Mission Control spaces to move or swap.", systemImage: "rectangle.3.group")
+                HStack(spacing: 10) {
+                    Image(systemName: model.scriptingAdditionState == .loaded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(model.scriptingAdditionState == .loaded ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Scripting addition: \(model.scriptingAdditionState.title)")
+                            .font(.subheadline.weight(.semibold))
+                        Text(model.scriptingAdditionState.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button {
+                    model.installScriptingAddition()
+                } label: {
+                    Label(model.scriptingAdditionState == .installing ? "Waiting for authorization…" : "Install / load scripting addition", systemImage: "lock.open")
+                }
+                .disabled(model.scriptingAdditionState == .installing)
+                Button("Refresh scripting-addition status") {
+                    model.refreshScriptingAdditionStatus()
+                }
+                Label("Space movement requires the addition to be loaded into Dock. macOS may require reduced SIP settings and the arm64e preview boot argument on Apple silicon.", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Open setup documentation") {
@@ -2141,6 +2387,13 @@ struct WorkspaceSpaceFrameKey: PreferenceKey {
     }
 }
 
+struct WorkspaceStripFrameKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newest in newest })
+    }
+}
+
 struct WorkspaceWindowFrameKey: PreferenceKey {
     static var defaultValue: [Int: CGRect] = [:]
 
@@ -2162,14 +2415,36 @@ struct WindowFrameReporter: View {
     }
 }
 
+struct SpaceFrameReporter: View {
+    let spaceID: Int
+
+    var body: some View {
+        GeometryReader { proxy in
+            Color.clear
+                .preference(key: WorkspaceSpaceFrameKey.self, value: [spaceID: proxy.frame(in: .global)])
+        }
+    }
+}
+
 @MainActor
 final class WorkspaceDropCoordinator: ObservableObject {
     @Published var spaceFrames: [Int: CGRect] = [:]
     @Published var windowFrames: [Int: CGRect] = [:]
+    @Published var stripFrames: [Int: CGRect] = [:]
+    @Published var minimizeTarget: Int?
     @Published var activePreview: WorkspaceDropPreview?
+    @Published var draggedWindowID: Int?
+
+    func intent(for id: Int) -> WindowDropIntent? {
+        guard case .window(let target, let intent) = activePreview, target == id else { return nil }
+        return intent
+    }
 
     func updatePreview(for item: WorkspaceDragItem, at location: CGPoint, model: YabaiModel) {
         if item.kind == "window" {
+            draggedWindowID = item.id
+            minimizeTarget = stripFrames.first(where: { $0.value.contains(location) })?.key
+            if minimizeTarget != nil { activePreview = nil; return }
             if let target = windowFrames.first(where: { $0.key != item.id && $0.value.contains(location) }) {
                 activePreview = .window(targetID: target.key, intent: WindowDropIntent(location: location, in: target.value))
                 return
@@ -2179,30 +2454,50 @@ final class WorkspaceDropCoordinator: ObservableObject {
                 return
             }
         } else if item.kind == "space",
-                  let targetSpace = spaceFrames.first(where: { $0.key != item.id && $0.value.contains(location) })?.key {
-            activePreview = .space(targetID: targetSpace, after: location.x > spaceFrames[targetSpace, default: .zero].midX)
+                  let target = spaceInsertionTarget(for: item.id, at: location, model: model) {
+            activePreview = .space(targetID: target.space, after: target.after)
             return
         }
         activePreview = nil
     }
 
     func handleDrop(_ item: WorkspaceDragItem, at location: CGPoint, model: YabaiModel) {
-        defer { activePreview = nil }
+        defer { activePreview = nil; draggedWindowID = nil; minimizeTarget = nil }
         if item.kind == "window" {
+            if let targetSpace = stripFrames.first(where: { $0.value.contains(location) })?.key {
+                model.minimizeWindow(item.id, in: targetSpace)
+                return
+            }
             if let target = windowFrames.first(where: { $0.key != item.id && $0.value.contains(location) }) {
                 model.dropWindow(item.id, onto: target.key, intent: WindowDropIntent(location: location, in: target.value))
                 return
             }
             if let targetSpace = spaceFrames.first(where: { $0.value.contains(location) })?.key {
-                model.moveWindow(item.id, toSpace: targetSpace)
+                model.restoreAndMoveWindow(item.id, toSpace: targetSpace)
             }
         } else if item.kind == "space",
-                  let targetSpace = spaceFrames.first(where: { $0.key != item.id && $0.value.contains(location) })?.key,
-                  let targetDisplay = model.spaces.first(where: { $0.index == targetSpace })?.display {
-            let after = location.x > spaceFrames[targetSpace, default: .zero].midX
-            model.dropSpace(item.id, on: targetSpace, display: targetDisplay, after: after)
+                  let target = spaceInsertionTarget(for: item.id, at: location, model: model) {
+            model.dropSpace(item.id, on: target.space, display: target.display, after: target.after)
         }
     }
+
+    private func spaceInsertionTarget(for source: Int, at location: CGPoint, model: YabaiModel) -> SpaceInsertionTarget? {
+        let candidates = model.spaces.compactMap { space -> (YabaiSpace, CGRect)? in
+            guard space.index != source, let frame = spaceFrames[space.index],
+                  frame.insetBy(dx: -12, dy: -8).contains(location) else { return nil }
+            return (space, frame)
+        }
+        guard let target = candidates.min(by: {
+            hypot($0.1.midX - location.x, $0.1.midY - location.y) < hypot($1.1.midX - location.x, $1.1.midY - location.y)
+        }) else { return nil }
+        return SpaceInsertionTarget(space: target.0.index, display: target.0.display, after: location.x > target.1.midX)
+    }
+}
+
+private struct SpaceInsertionTarget {
+    let space: Int
+    let display: Int
+    let after: Bool
 }
 
 enum WindowDropIntent: String, Equatable {
@@ -2216,6 +2511,16 @@ enum WindowDropIntent: String, Equatable {
         else if y < 0.25 { self = .north }
         else if y > 0.75 { self = .south }
         else { self = .center }
+    }
+
+    func previewRect(in size: CGSize) -> CGRect {
+        switch self {
+        case .center: return CGRect(origin: .zero, size: size)
+        case .west: return CGRect(x: 0, y: 0, width: size.width / 2, height: size.height)
+        case .east: return CGRect(x: size.width / 2, y: 0, width: size.width / 2, height: size.height)
+        case .north: return CGRect(x: 0, y: 0, width: size.width, height: size.height / 2)
+        case .south: return CGRect(x: 0, y: size.height / 2, width: size.width, height: size.height / 2)
+        }
     }
 
     var label: String {
@@ -2448,14 +2753,22 @@ final class YabaiModel: ObservableObject {
     @Published var showOnboarding: Bool
     @Published var updateStatus: UpdateStatus = .idle
     @Published var shortcutStatus: String?
+    @Published var shortcutDaemonStatus: String?
+    @Published var scriptingAdditionState: ScriptingAdditionState = .unknown
+    @Published var selectedSpaceIndex: Int?
 
     private let decoder = JSONDecoder()
     private let systemYabaiCandidates = ["/opt/homebrew/bin/yabai", "/usr/local/bin/yabai", "/usr/bin/yabai"]
     private let serviceLabel = "com.yabui.runtime"
+    private let scriptingAdditionPath = "/Library/ScriptingAdditions/yabai.osax"
     let currentVersion: String
     private var refreshTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     private var serviceTask: Task<Void, Never>?
+    private var globalShortcutMonitor: Any?
+    private var localShortcutMonitor: Any?
+    private var lastShortcutAction = ""
+    private var lastShortcutDate = Date.distantPast
     private let preferredLayoutKey = "yabUI.preferredLayout"
     private let preferredSplitTypeKey = "yabUI.preferredSplitType"
     private let managedConfigStart = "# BEGIN yabUI managed settings"
@@ -2467,6 +2780,19 @@ final class YabaiModel: ObservableObject {
         currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
         settings = Self.readSettings(from: Self.yabaiConfigFileURL)
         showOnboarding = !UserDefaults.standard.bool(forKey: "yabUI.onboarding.complete")
+        selectedSpaceIndex = nil
+        shortcutDaemonStatus = nil
+        refreshScriptingAdditionStatus()
+        installGlobalShortcutFallback()
+    }
+
+    deinit {
+        if let globalShortcutMonitor {
+            NSEvent.removeMonitor(globalShortcutMonitor)
+        }
+        if let localShortcutMonitor {
+            NSEvent.removeMonitor(localShortcutMonitor)
+        }
     }
 
     private var yabaiCandidates: [String] {
@@ -2629,6 +2955,43 @@ final class YabaiModel: ObservableObject {
         NSWorkspace.shared.selectFile(bundledRuntimeAppPath, inFileViewerRootedAtPath: "/")
     }
 
+    func refreshScriptingAdditionStatus() {
+        let path = scriptingAdditionPath
+        let socket = "/tmp/yabai-sa_\(userID).socket"
+        scriptingAdditionState = .unknown
+        Task { [weak self] in
+            let state = await Task.detached(priority: .utility) {
+                Self.inspectScriptingAddition(path: path, socket: socket)
+            }.value
+            self?.scriptingAdditionState = state
+        }
+    }
+
+    func installScriptingAddition() {
+        guard scriptingAdditionState != .installing else { return }
+        guard let runtime = bundledYabaiPath ?? (yabaiPath.isEmpty ? nil : yabaiPath) else {
+            scriptingAdditionState = .failed("The bundled runtime is missing from this app.")
+            return
+        }
+
+        scriptingAdditionState = .installing
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.performPrivilegedScriptingAdditionLoad(path: runtime)
+            }.value
+
+            guard let self else { return }
+            self.logs.insert(ActivityLog(command: "yabai --load-sa", output: result.output, success: result.success), at: 0)
+            if result.success {
+                self.scriptingAdditionState = .loaded
+                self.spaceReorderUnavailable = false
+                self.restartService()
+            } else {
+                self.scriptingAdditionState = Self.classifyScriptingAdditionFailure(result.output)
+            }
+        }
+    }
+
     func persistYabaiConfiguration() {
         let fileManager = FileManager.default
         do {
@@ -2654,15 +3017,57 @@ final class YabaiModel: ObservableObject {
             try content.write(to: skhdConfigFileURL, atomically: true, encoding: .utf8)
 
             if let skhdPath {
-                let result = Self.executeSystem(skhdPath, ["--reload"])
+                let start = Self.executeSystem(skhdPath, ["--start-service"])
+                let reload = Self.executeSystem(skhdPath, ["--reload"])
+                let result = reload.success ? reload : start
                 shortcutStatus = result.success
                     ? "Shortcuts installed and skhd reloaded."
-                    : "Shortcuts saved, but skhd could not reload: \(result.output)"
+                    : "Shortcuts saved, but skhd could not start or reload: \(result.output)"
+                checkShortcutDaemon()
             } else {
                 shortcutStatus = "Shortcuts saved to \(skhdConfigFileURL.path). Install skhd to activate them."
+                shortcutDaemonStatus = "skhd was not found. Install it with Homebrew, then Apply changes again."
             }
         } catch {
             shortcutStatus = "Could not save keyboard shortcuts: \(error.localizedDescription)"
+        }
+    }
+
+    func openKeyboardShortcutsFile() {
+        let fileManager = FileManager.default
+        do {
+            try fileManager.createDirectory(at: skhdConfigFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !fileManager.fileExists(atPath: skhdConfigFileURL.path) {
+                try "# skhd configuration\n".write(to: skhdConfigFileURL, atomically: true, encoding: .utf8)
+            }
+
+            let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+            if fileManager.fileExists(atPath: textEdit.path) {
+                NSWorkspace.shared.open(
+                    [skhdConfigFileURL],
+                    withApplicationAt: textEdit,
+                    configuration: NSWorkspace.OpenConfiguration(),
+                    completionHandler: nil
+                )
+            } else {
+                NSWorkspace.shared.open(skhdConfigFileURL)
+            }
+            shortcutStatus = "Opened \(skhdConfigFileURL.path) in TextEdit. Apply changes when finished."
+        } catch {
+            shortcutStatus = "Could not open skhdrc: \(error.localizedDescription)"
+        }
+    }
+
+    func checkShortcutDaemon() {
+        guard skhdPath != nil else {
+            shortcutDaemonStatus = "skhd is not installed."
+            return
+        }
+        let result = Self.executeSystem("/bin/launchctl", ["print", "gui/\(userID)/com.koekeishiya.skhd"])
+        if result.success {
+            shortcutDaemonStatus = "skhd is running and its configuration is loaded."
+        } else {
+            shortcutDaemonStatus = "skhd is not running. Apply changes to start it."
         }
     }
 
@@ -2706,46 +3111,76 @@ final class YabaiModel: ObservableObject {
     }
 
     private var keyboardShortcutBlock: String {
-        let yabai = Self.shellQuote(bundledYabaiPath ?? "yabai")
-        let prefix = "USER=\"${USER:-$(id -un)}\"; \(yabai) -m"
+        let prefix = "open -g"
         let lines = [
             "# Window focus",
-            "alt - h : \(prefix) window --focus west",
-            "alt - j : \(prefix) window --focus south",
-            "alt - k : \(prefix) window --focus north",
-            "alt - l : \(prefix) window --focus east",
+            "alt - h : \(prefix) 'yabui://shortcut/focus-west'",
+            "alt - j : \(prefix) 'yabui://shortcut/focus-south'",
+            "alt - k : \(prefix) 'yabui://shortcut/focus-north'",
+            "alt - l : \(prefix) 'yabui://shortcut/focus-east'",
             "",
             "# Window movement and layout",
-            "shift + alt - h : \(prefix) window --swap west",
-            "shift + alt - j : \(prefix) window --swap south",
-            "shift + alt - k : \(prefix) window --swap north",
-            "shift + alt - l : \(prefix) window --swap east",
-            "shift + cmd - h : \(prefix) window --warp west",
-            "shift + cmd - j : \(prefix) window --warp south",
-            "shift + cmd - k : \(prefix) window --warp north",
-            "shift + cmd - l : \(prefix) window --warp east",
-            "alt - d : \(prefix) window --toggle zoom-parent",
-            "alt - f : \(prefix) window --toggle zoom-fullscreen",
-            "alt - e : \(prefix) window --toggle split",
-            "alt - t : \(prefix) window --toggle float",
+            "shift + alt - h : \(prefix) 'yabui://shortcut/swap-west'",
+            "shift + alt - j : \(prefix) 'yabui://shortcut/swap-south'",
+            "shift + alt - k : \(prefix) 'yabui://shortcut/swap-north'",
+            "shift + alt - l : \(prefix) 'yabui://shortcut/swap-east'",
+            "shift + cmd - h : \(prefix) 'yabui://shortcut/warp-west'",
+            "shift + cmd - j : \(prefix) 'yabui://shortcut/warp-south'",
+            "shift + cmd - k : \(prefix) 'yabui://shortcut/warp-north'",
+            "shift + cmd - l : \(prefix) 'yabui://shortcut/warp-east'",
+            "alt - d : \(prefix) 'yabui://shortcut/zoom-parent'",
+            "alt - f : \(prefix) 'yabui://shortcut/zoom-fullscreen'",
+            "alt - e : \(prefix) 'yabui://shortcut/toggle-split'",
+            "alt - t : \(prefix) 'yabui://shortcut/toggle-float'",
             "",
             "# Spaces",
-            "shift + alt - 0 : \(prefix) space --balance",
-            "cmd + alt - 1 : \(prefix) space --focus 1",
-            "cmd + alt - 2 : \(prefix) space --focus 2",
-            "cmd + alt - 3 : \(prefix) space --focus 3",
-            "cmd + alt - 4 : \(prefix) space --focus 4",
-            "cmd + alt - 5 : \(prefix) space --focus 5",
-            "cmd + alt - 6 : \(prefix) space --focus 6",
-            "cmd + alt - 7 : \(prefix) space --focus 7",
-            "cmd + alt - 8 : \(prefix) space --focus 8",
-            "cmd + alt - 9 : \(prefix) space --focus 9"
+            "shift + alt - 0 : \(prefix) 'yabui://shortcut/balance-space'",
+            "cmd + alt - 1 : \(prefix) 'yabui://shortcut/focus-space-1'",
+            "cmd + alt - 2 : \(prefix) 'yabui://shortcut/focus-space-2'",
+            "cmd + alt - 3 : \(prefix) 'yabui://shortcut/focus-space-3'",
+            "cmd + alt - 4 : \(prefix) 'yabui://shortcut/focus-space-4'",
+            "cmd + alt - 5 : \(prefix) 'yabui://shortcut/focus-space-5'",
+            "cmd + alt - 6 : \(prefix) 'yabui://shortcut/focus-space-6'",
+            "cmd + alt - 7 : \(prefix) 'yabui://shortcut/focus-space-7'",
+            "cmd + alt - 8 : \(prefix) 'yabui://shortcut/focus-space-8'",
+            "cmd + alt - 9 : \(prefix) 'yabui://shortcut/focus-space-9'"
         ]
         return ([managedShortcutStart] + lines + [managedShortcutEnd]).joined(separator: "\n")
     }
 
-    private static func shellQuote(_ value: String) -> String {
+    private nonisolated static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private nonisolated static func appleScriptQuote(_ value: String) -> String {
+        "\"" + value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    private nonisolated static func inspectScriptingAddition(path: String, socket: String) -> ScriptingAdditionState {
+        if FileManager.default.fileExists(atPath: path), FileManager.default.fileExists(atPath: socket) { return .loaded }
+        let sip = executeSystem("/usr/bin/csrutil", ["status"])
+        if sip.success && sip.output.lowercased().contains("status: enabled") {
+            return .blocked("System Integrity Protection is enabled. The scripting addition requires reduced SIP protections and Apple Silicon boot configuration; macOS 27 support may also be incomplete.")
+        }
+        guard FileManager.default.fileExists(atPath: path) else { return .notInstalled }
+        return .installedNotLoaded
+    }
+
+    private nonisolated static func performPrivilegedScriptingAdditionLoad(path: String) -> CommandResult {
+        let command = "\(shellQuote(path)) --load-sa"
+        let script = "do shell script \(appleScriptQuote(command)) with administrator privileges"
+        return executeSystem("/usr/bin/osascript", ["-e", script])
+    }
+
+    private nonisolated static func classifyScriptingAdditionFailure(_ output: String) -> ScriptingAdditionState {
+        let message = output.isEmpty ? "macOS could not load the scripting addition." : output
+        let lowercased = message.lowercased()
+        if lowercased.contains("system integrity protection") || lowercased.contains("arm64e") || lowercased.contains("boot-arg") {
+            return .blocked(message)
+        }
+        return .failed(message)
     }
 
     private static func removeManagedSection(from content: String, start: String, end: String) -> String {
@@ -3021,6 +3456,11 @@ final class YabaiModel: ObservableObject {
             spaces = snapshot.spaces
             displays = snapshot.displays
             dataError = snapshot.error
+            if let selectedSpaceIndex, snapshot.spaces.contains(where: { $0.index == selectedSpaceIndex }) {
+                self.selectedSpaceIndex = selectedSpaceIndex
+            } else {
+                self.selectedSpaceIndex = snapshot.spaces.first(where: { $0.isFocused })?.index
+            }
 
             // Yabai keeps layout configuration in the daemon's memory. An
             // external restart can therefore bring it back with its default
@@ -3037,6 +3477,7 @@ final class YabaiModel: ObservableObject {
             windows = []
             spaces = []
             displays = []
+            selectedSpaceIndex = nil
             dataError = nil
             if !snapshot.runtimeAvailable {
                 servicePhase = .unavailable
@@ -3049,10 +3490,23 @@ final class YabaiModel: ObservableObject {
         }
     }
     func focusWindow(_ id: Int) { _ = command(["-m", "window", "--focus", "\(id)"]); refresh() }
-    func focusSpace(_ index: Int) { _ = command(["-m", "space", "--focus", "\(index)"]); refresh() }
+    func selectSpace(_ index: Int) {
+        guard spaces.contains(where: { $0.index == index }) else { return }
+        selectedSpaceIndex = index
+    }
+    func focusSpace(_ index: Int) {
+        selectSpace(index)
+        _ = command(["-m", "space", "--focus", "\(index)"])
+        refresh()
+    }
     func focusDisplay(_ index: Int) { _ = command(["-m", "display", "\(index)", "--focus"]); refresh() }
 
     var currentSpaceIndex: Int? { spaces.first(where: { $0.isFocused })?.index }
+    var commandSpaceIndex: Int? { selectedSpaceIndex ?? currentSpaceIndex }
+    var selectedSpaceDisplay: Int? {
+        guard let commandSpaceIndex else { return nil }
+        return spaces.first(where: { $0.index == commandSpaceIndex })?.display
+    }
 
     func adjacentSpaceIndex(from spaceIndex: Int, direction: AdjacentSpaceDirection) -> Int? {
         guard let source = spaces.first(where: { $0.index == spaceIndex }) else { return nil }
@@ -3109,9 +3563,31 @@ final class YabaiModel: ObservableObject {
         guard let spaceIndex else { return }
         let candidates = windows.filter { $0.space == spaceIndex && $0.isMinimized }
         for window in candidates {
-            _ = command(["-m", "window", "\(window.id)", "--deminimize"])
+            _ = command(["-m", "window", "--deminimize", "\(window.id)"])
         }
         refresh()
+    }
+
+    func minimizeWindow(_ id: Int, in targetSpace: Int) {
+        guard let window = windows.first(where: { $0.id == id }) else { return }
+        if window.isMinimized && window.space == targetSpace { return }
+        if window.isMinimized {
+            guard command(["-m", "window", "--deminimize", "\(id)"]).success else { refresh(); return }
+        }
+        if window.space != targetSpace {
+            guard command(["-m", "window", "\(id)", "--space", "\(targetSpace)"]).success else { refresh(); return }
+        }
+        _ = command(["-m", "window", "\(id)", "--minimize"])
+        refresh()
+    }
+
+    func restoreAndMoveWindow(_ id: Int, toSpace space: Int) {
+        guard let window = windows.first(where: { $0.id == id }) else { return }
+        if window.isMinimized {
+            guard command(["-m", "window", "--deminimize", "\(id)"]).success else { refresh(); return }
+        }
+        if window.space != space { moveWindow(id, toSpace: space) }
+        else { refresh() }
     }
 
     func moveWindow(_ id: Int, toSpace space: Int) {
@@ -3215,12 +3691,21 @@ final class YabaiModel: ObservableObject {
               let sourceSpace = windows.first(where: { $0.id == source })?.space,
               let targetSpace = windows.first(where: { $0.id == target })?.space else { return }
         let focusedWindowID = windows.first(where: { $0.isFocused })?.id
+        if let sourceWindow = windows.first(where: { $0.id == source }) {
+            if sourceWindow.isMinimized {
+                guard command(["-m", "window", "--deminimize", "\(source)"]).success else { refresh(); return }
+            }
+            if sourceWindow.isFloating {
+                guard command(["-m", "window", "\(source)", "--toggle", "float"]).success else { refresh(); return }
+            }
+        }
 
         var didMove = true
         if sourceSpace != targetSpace {
             didMove = command(["-m", "window", "\(source)", "--space", "\(targetSpace)"]).success
         }
 
+        guard didMove else { refresh(); return }
         switch intent {
         case .center:
             _ = command(["-m", "window", "\(source)", "--swap", "\(target)"])
@@ -3268,6 +3753,9 @@ final class YabaiModel: ObservableObject {
             didReorder = moveSpace(source, before: target)
         }
         spaceReorderUnavailable = !didReorder
+        if !didReorder, let output = logs.first?.output, !output.isEmpty {
+            scriptingAdditionState = Self.classifyScriptingAdditionFailure(output)
+        }
     }
 
     func handleWorkspaceDrop(_ item: WorkspaceDragItem, targetSpace: Int?, targetDisplay: Int) {
@@ -3328,8 +3816,122 @@ final class YabaiModel: ObservableObject {
         _ = command(["-m", "space", "\(index)"] + arguments)
         refresh()
     }
+
+    private func installGlobalShortcutFallback() {
+        globalShortcutMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.queueShortcutEvent(event)
+        }
+        localShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.queueShortcutEvent(event)
+            return event
+        }
+    }
+
+    private func queueShortcutEvent(_ event: NSEvent) {
+        guard let action = Self.shortcutAction(for: event) else { return }
+        Task { @MainActor [weak self] in
+            self?.performShortcutAction(action)
+        }
+    }
+
+    private nonisolated static func shortcutAction(for event: NSEvent) -> String? {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let option = modifiers.contains(.option)
+        let shift = modifiers.contains(.shift)
+        let command = modifiers.contains(.command)
+
+        if option && !shift && !command, ["h", "j", "k", "l"].contains(key) {
+            return "focus-\(Self.shortcutDirection(for: key))"
+        }
+        if option && shift && !command, ["h", "j", "k", "l"].contains(key) {
+            return "swap-\(Self.shortcutDirection(for: key))"
+        }
+        if command && shift && !option, ["h", "j", "k", "l"].contains(key) {
+            return "warp-\(Self.shortcutDirection(for: key))"
+        }
+        if option && !shift && !command {
+            switch key {
+            case "d": return "zoom-parent"
+            case "f": return "zoom-fullscreen"
+            case "e": return "toggle-split"
+            case "t": return "toggle-float"
+            default: break
+            }
+        }
+        if option && shift && !command, key == "0" {
+            return "balance-space"
+        }
+        if option && command && !shift, let space = Int(key), (1...9).contains(space) {
+            return "focus-space-\(space)"
+        }
+        return nil
+    }
+
+    private nonisolated static func shortcutDirection(for key: String) -> String {
+        switch key {
+        case "h": return "west"
+        case "j": return "south"
+        case "k": return "north"
+        default: return "east"
+        }
+    }
+
+    func handleShortcutURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "yabui", url.host?.lowercased() == "shortcut" else { return }
+        let action = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        performShortcutAction(action)
+    }
+
+    private func performShortcutAction(_ action: String) {
+        guard !action.isEmpty else { return }
+        let now = Date()
+        if action == lastShortcutAction, now.timeIntervalSince(lastShortcutDate) < 0.45 {
+            return
+        }
+        lastShortcutAction = action
+        lastShortcutDate = now
+
+        let arguments: [String]
+
+        switch action {
+        case "focus-west", "focus-south", "focus-north", "focus-east":
+            arguments = ["-m", "window", "--focus", String(action.dropFirst("focus-".count))]
+        case "swap-west", "swap-south", "swap-north", "swap-east":
+            arguments = ["-m", "window", "--swap", String(action.dropFirst("swap-".count))]
+        case "warp-west", "warp-south", "warp-north", "warp-east":
+            arguments = ["-m", "window", "--warp", String(action.dropFirst("warp-".count))]
+        case "zoom-parent":
+            arguments = ["-m", "window", "--toggle", "zoom-parent"]
+        case "zoom-fullscreen":
+            arguments = ["-m", "window", "--toggle", "zoom-fullscreen"]
+        case "toggle-split":
+            arguments = ["-m", "window", "--toggle", "split"]
+        case "toggle-float":
+            arguments = ["-m", "window", "--toggle", "float"]
+        case "balance-space":
+            arguments = ["-m", "space", "--balance"]
+        default:
+            guard action.hasPrefix("focus-space-"),
+                  let index = Int(action.dropFirst("focus-space-".count)) else { return }
+            focusSpace(index)
+            return
+        }
+
+        _ = command(arguments)
+        refresh()
+    }
+
     func windowAction(_ action: String) { _ = command(["-m", "window"] + action.split(separator: " ").map(String.init)); refresh() }
-    func spaceAction(_ action: String) { _ = command(["-m", "space"] + action.split(separator: " ").map(String.init)); refresh() }
+    func spaceAction(_ action: String) {
+        let arguments = action.split(separator: " ").map(String.init)
+        if let selectedSpaceIndex {
+            _ = command(["-m", "space", "\(selectedSpaceIndex)"] + arguments)
+        } else {
+            _ = command(["-m", "space"] + arguments)
+        }
+        refresh()
+    }
     func setConfig(_ key: String, _ value: String) {
         _ = command(["-m", "config", key, value])
         updateSetting(key, value)

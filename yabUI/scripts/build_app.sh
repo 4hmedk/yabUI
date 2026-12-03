@@ -10,9 +10,8 @@ rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" \
   "$OUT/Contents/Resources/yabUI Runtime.app/Contents/MacOS"
 
-SWIFTC="${SWIFTC:-/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc}"
-SDK="${SDK:-/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk}"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+SWIFTC="${SWIFTC:-$(xcrun --find swiftc)}"
+SDK="${SDK:-$(xcrun --show-sdk-path)}"
 
 for ARCH in arm64 x86_64; do
   "$SWIFTC" "$PROJECT/Sources/yabUI/YabaiControl.swift" -o "$DIST/yabUI-$ARCH" \

@@ -58,14 +58,12 @@ open-source project does not ship with a paid Developer ID certificate; if
 Gatekeeper blocks the download, use Open from the app’s context menu once, then
 complete onboarding.
 
+Space reordering requires the scripting addition. It requires reduced System
+Integrity Protection and `-arm64e_preview_abi` on Apple silicon; support for
+macOS 27 space operations is incomplete. See the upstream
+[setup instructions](https://github.com/asmvik/yabai/wiki/Disabling-System-Integrity-Protection).
+
 ## The app surface
-
-### Overview
-
-The Overview tab shows service health, quick layout controls, recent activity,
-open applications, and one unified map of visible windows. A tile keeps the
-window's approximate size and layout relationship while remaining readable at
-compact sizes.
 
 ### Workspace
 
@@ -80,19 +78,17 @@ rebalances affected spaces after a move so empty gaps do not linger.
 
 ### Menu bar
 
-The menu-bar item opens a proper yabUI surface rather than a plain command menu.
-It includes:
+The menu-bar panel presents the workspace in a wrapping grid. It includes:
 
 - play/pause-style start and stop control
 - restart and refresh
 - a live compact window map
 - click-to-focus tiles
 - drag-to-move and drag-to-split tiles
-- balance, float/tile, zoom, and rotate actions
+- per-space actions and a strip for minimizing and restoring windows
 
 ## Controls at a glance
 
-- Overview — service health, a unified window map, app inventory, and recent activity
 - Workspace — drag spaces and window tiles, move windows between spaces, swap, split, and rebalance
 - Menu bar — start/stop/restart, refresh, quick layout actions, and a compact live map
 - Activity — a transparent command history with success and failure details
