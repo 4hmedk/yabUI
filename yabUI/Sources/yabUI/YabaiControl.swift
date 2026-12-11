@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ApplicationServices
 import Foundation
 import UniformTypeIdentifiers
 
@@ -416,9 +417,27 @@ struct OnboardingPage<Content: View>: View {
     }
 }
 
+private struct MenuWindowSelectionKey: EnvironmentKey {
+    static let defaultValue: Binding<Int?>? = nil
+}
+
+extension EnvironmentValues {
+    fileprivate var menuWindowSelection: Binding<Int?>? {
+        get { self[MenuWindowSelectionKey.self] }
+        set { self[MenuWindowSelectionKey.self] = newValue }
+    }
+}
+
 struct StatusSurfaceView: View {
     @EnvironmentObject private var model: YabaiModel
     @Environment(\.openWindow) private var openWindow
+
+    @State private var selectedWindowID: Int?
+
+    private var targetWindow: YabaiWindow? {
+        if let selectedWindowID { return model.windows.first { $0.id == selectedWindowID } }
+        return model.windows.first { $0.isFocused }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -426,6 +445,21 @@ struct StatusSurfaceView: View {
                 Circle().fill(model.isRunning ? Color.green : Color.secondary).frame(width: 8, height: 8)
                 Text(model.servicePhase.title).font(.caption.weight(.semibold))
                 Spacer()
+                if let window = targetWindow {
+                    Text(window.app).font(.caption).lineLimit(1)
+                        .help(window.title)
+                }
+                Button {
+                    guard let window = targetWindow else { return }
+                    selectedWindowID = window.id
+                    model.toggleFloating(windowID: window.id)
+                } label: {
+                    Label(targetWindow?.isFloating == true ? "Tile Window" : "Float Window",
+                          systemImage: targetWindow?.isFloating == true ? "rectangle.split.2x1" : "macwindow.on.rectangle")
+                }
+                .disabled(!model.isRunning || targetWindow?.canToggleFloating != true)
+                .help("Toggle floating for the selected window")
+                Divider().frame(height: 16)
                 Button { model.toggleService() } label: {
                     Image(systemName: model.isRunning ? "stop.fill" : "play.fill")
                 }.help(model.isRunning ? "Stop Yabai" : "Start Yabai")
@@ -441,9 +475,13 @@ struct StatusSurfaceView: View {
             .padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
             WorkspaceView(compact: true)
+                .environment(\.menuWindowSelection, $selectedWindowID)
         }
         .frame(width: min(1100, (NSScreen.main?.visibleFrame.width ?? 1160) - 24),
                height: min(800, (NSScreen.main?.visibleFrame.height ?? 860) - 24))
+        .onChange(of: model.windows.map(\.id)) { _, ids in
+            if let selectedWindowID, !ids.contains(selectedWindowID) { self.selectedWindowID = nil }
+        }
         .task { model.startPolling() }
     }
 }
@@ -1219,6 +1257,7 @@ struct WorkspaceWindowStrip: View {
 struct WorkspaceStripItem: View {
     @EnvironmentObject private var model: YabaiModel
     @EnvironmentObject private var dropCoordinator: WorkspaceDropCoordinator
+    @Environment(\.menuWindowSelection) private var menuSelection
     let window: YabaiWindow
     @State private var offset = CGSize.zero
     @State private var dragged = false
@@ -1230,10 +1269,16 @@ struct WorkspaceStripItem: View {
                     Image(systemName: "minus.circle.fill").font(.system(size: 9)).foregroundStyle(.orange)
                 }
             }
+            .background(menuSelection?.wrappedValue == window.id ? Color.accentColor.opacity(0.45) : .clear,
+                        in: RoundedRectangle(cornerRadius: 5))
             .contentShape(Rectangle())
             .offset(offset).zIndex(offset == .zero ? 0 : 20)
             .help("\(window.app) — \(window.title). Drag to restore or move.")
-            .onTapGesture { if !dragged && window.isMinimized { model.restoreAndMoveWindow(window.id, toSpace: window.space) } }
+            .onTapGesture {
+                guard !dragged else { return }
+                if window.isMinimized { model.restoreAndMoveWindow(window.id, toSpace: window.space) }
+                menuSelection?.wrappedValue = window.id
+            }
             .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
                 .onChanged { value in
                     dragged = true; offset = value.translation
@@ -1281,6 +1326,7 @@ struct WindowTile: View {
     let window: YabaiWindow
     let bounds: WindowMapBounds
     let canvasSize: CGSize
+    var isSelected = false
 
     var body: some View {
         if let tileRect = WindowTileLayout.rect(window: window, bounds: bounds, canvasSize: canvasSize) {
@@ -1290,7 +1336,9 @@ struct WindowTile: View {
                 .contentShape(Rectangle())
             .frame(width: tileRect.width, height: tileRect.height, alignment: .center)
             .background(window.isFocused ? Color.blue.opacity(0.52) : Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(window.isFocused ? Color.blue : Color.white.opacity(0.16), lineWidth: window.isFocused ? 2 : 1))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(
+                isSelected ? Color.orange : window.isFocused ? Color.blue : Color.white.opacity(0.16),
+                lineWidth: isSelected || window.isFocused ? 2 : 1))
             .position(x: tileRect.midX, y: tileRect.midY)
             .help("\(window.app.isEmpty ? "Window" : window.app) — \(window.title.isEmpty ? "Untitled" : window.title)")
         }
@@ -1382,7 +1430,26 @@ struct WorkspaceView: View {
             if model.shouldShowWarning, let dataError = model.dataError {
                 DataStatusBanner(message: dataError)
             }
-            if spaceReorderNeedsScriptingAddition && !compact {
+            if let reorderError = model.spaceReorderError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(reorderError).font(.caption)
+                    Spacer()
+                    Button { model.spaceReorderError = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                }.padding(8).background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if let focusError = model.spaceFocusError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(focusError).font(.caption)
+                    Spacer()
+                    Button { model.spaceFocusError = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).help("Dismiss")
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if spaceReorderNeedsScriptingAddition && !compact && model.scriptingAdditionState == .loaded {
                 DataStatusBanner(title: "Space reordering needs setup", message: "The scripting addition is not loaded. Open Settings → Space reordering, enable it, then retry the drop.")
             }
             if displayIndices.isEmpty {
@@ -1652,6 +1719,17 @@ struct WorkspaceSpaceTile: View {
             Button { model.spaceCommand(space.index, ["--rotate", "90"]) } label: { Image(systemName: "rotate.right") }
                 .help("Rotate layout")
             Menu {
+                Button("Move Space left") {
+                    if let previous = model.adjacentSpaceIndex(from: space.index, direction: .previous) {
+                        model.dropSpace(space.index, on: previous, display: displayIndex, after: false)
+                    }
+                }.disabled(model.adjacentSpaceIndex(from: space.index, direction: .previous) == nil || model.isReorderingSpace)
+                Button("Move Space right") {
+                    if let next = model.adjacentSpaceIndex(from: space.index, direction: .next) {
+                        model.dropSpace(space.index, on: next, display: displayIndex, after: true)
+                    }
+                }.disabled(model.adjacentSpaceIndex(from: space.index, direction: .next) == nil || model.isReorderingSpace)
+                Divider()
                 Button("New space on Display \(displayIndex)") {
                     model.createSpace(onDisplay: displayIndex)
                 }
@@ -1750,6 +1828,7 @@ struct WorkspaceSpaceTile: View {
 struct WorkspaceWindowTile: View {
     @EnvironmentObject private var model: YabaiModel
     @EnvironmentObject private var dropCoordinator: WorkspaceDropCoordinator
+    @Environment(\.menuWindowSelection) private var menuSelection
     let window: YabaiWindow
     let bounds: WindowMapBounds
     let canvasSize: CGSize
@@ -1757,12 +1836,13 @@ struct WorkspaceWindowTile: View {
     @State private var didDrag = false
 
     var body: some View {
-        WindowTile(window: window, bounds: bounds, canvasSize: canvasSize)
+        WindowTile(window: window, bounds: bounds, canvasSize: canvasSize, isSelected: menuSelection?.wrappedValue == window.id)
             .offset(dragOffset)
             .zIndex(dragOffset == .zero ? 0 : 20)
             .onTapGesture {
                 guard !didDrag else { return }
-                model.focusWindow(window.id)
+                if let menuSelection { menuSelection.wrappedValue = window.id }
+                else { model.focusWindow(window.id) }
             }
             .gesture(
                 DragGesture(minimumDistance: 8, coordinateSpace: .global)
@@ -1779,6 +1859,9 @@ struct WorkspaceWindowTile: View {
             )
             .contextMenu {
                 Text(window.app.isEmpty ? "Window" : window.app)
+                if menuSelection != nil {
+                    Button("Focus Window") { model.focusWindow(window.id) }
+                }
                 Divider()
                 Button("Move to previous space") {
                     model.moveWindowToAdjacentSpace(window.id, direction: .previous)
@@ -2601,6 +2684,7 @@ struct YabaiWindow: Identifiable, Decodable {
     let canMove: Bool
     let canResize: Bool
     let frame: YabaiFrame?
+    var canToggleFloating: Bool { !isNativeFullscreen && !isMinimized && !isHidden && canMove }
     var isRenderable: Bool { !isMinimized && !isHidden && frame != nil }
     var isOverlayWindow: Bool {
         if isNativeFullscreen { return false }
@@ -2648,6 +2732,7 @@ struct YabaiFrame: Decodable {
 
 struct YabaiSpace: Identifiable, Decodable {
     let index: Int
+    let uuid: String
     let label: String
     let display: Int
     let windows: [Int]
@@ -2655,11 +2740,12 @@ struct YabaiSpace: Identifiable, Decodable {
     let isFocused: Bool
     var id: Int { index }
     var windowCount: Int { windows.count }
-    enum CodingKeys: String, CodingKey { case index, label, display, windows, layout, type, hasFocus = "has-focus", focused }
+    enum CodingKeys: String, CodingKey { case index, uuid, label, display, windows, layout, type, hasFocus = "has-focus", focused }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         index = try values.decodeIfPresent(Int.self, forKey: .index) ?? 0
+        uuid = try values.decodeIfPresent(String.self, forKey: .uuid) ?? ""
         label = try values.decodeIfPresent(String.self, forKey: .label) ?? ""
         display = try values.decodeIfPresent(Int.self, forKey: .display) ?? 0
         windows = try values.decodeIfPresent([Int].self, forKey: .windows) ?? []
@@ -2736,6 +2822,111 @@ private enum ServiceOperation {
     case start, stop, restart
 }
 
+// Uses Mission Control's accessibility elements. The full order is checked
+// by persistent Space UUID before and after the drag; ambiguous geometry aborts.
+private enum MissionControlReorder {
+    private static func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+    private static func children(_ element: AXUIElement) -> [AXUIElement] {
+        attr(element, kAXChildrenAttribute as String) as? [AXUIElement] ?? []
+    }
+    private static func text(_ element: AXUIElement, _ name: String) -> String {
+        attr(element, name) as? String ?? ""
+    }
+    private static func rect(_ element: AXUIElement) -> CGRect? {
+        guard let p = attr(element, kAXPositionAttribute as String),
+              let z = attr(element, kAXSizeAttribute as String),
+              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(z) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero; var size = CGSize.zero
+        guard AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(z as! AXValue, .cgSize, &size),
+              size.width > 10, size.height > 10 else { return nil }
+        return CGRect(origin: point, size: size)
+    }
+    private static func findLists(_ node: AXUIElement, depth: Int = 0) -> [[CGRect]] {
+        guard depth < 12 else { return [] }
+        let label = text(node, kAXDescriptionAttribute as String) + " " + text(node, kAXTitleAttribute as String) + " " + text(node, "AXIdentifier")
+        if label.localizedCaseInsensitiveContains("Spaces Bar") {
+            return children(node).flatMap { child -> [[CGRect]] in
+                guard text(child, kAXRoleAttribute as String) == kAXListRole as String else { return [] }
+                let buttons = children(child).filter { text($0, kAXRoleAttribute as String) == kAXButtonRole as String }
+                let frames = buttons.compactMap { rect($0) }
+                return frames.count == buttons.count && !frames.isEmpty ? [frames] : []
+            }
+        }
+        return children(node).flatMap { findLists($0, depth: depth + 1) }
+    }
+    private static func query(_ path: String, _ display: Int) -> [String]? {
+        let process = Process(); let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["-m", "query", "--spaces"]
+        process.standardOutput = pipe; process.standardError = Pipe()
+        do { try process.run(); let data = pipe.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let spaces = try? JSONDecoder().decode([YabaiSpace].self, from: data) else { return nil }
+            return spaces.filter { $0.display == display }.sorted { $0.index < $1.index }.map(\.uuid)
+        } catch { return nil }
+    }
+    private static func key(_ code: CGKeyCode) {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { return }
+        down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
+    }
+    static func run(path: String, display: Int, frame: YabaiFrame, identities: [String], source: Int, target: Int, after: Bool) -> CommandResult {
+        guard AXIsProcessTrusted() else { return CommandResult(success: false, output: "Grant yabUI Accessibility permission to reorder Spaces.") }
+        guard source != target, identities.indices.contains(source), identities.indices.contains(target),
+              query(path, display) == identities else { return CommandResult(success: false, output: "Space order changed. Refresh and try again.") }
+        var expected = identities
+        let moved = expected.remove(at: source)
+        let targetIdentity = identities[target]
+        guard let insertion = expected.firstIndex(of: targetIdentity) else { return CommandResult(success: false, output: "Target Space changed.") }
+        expected.insert(moved, at: insertion + (after ? 1 : 0))
+        if expected == identities { return CommandResult(success: true, output: "Space is already in that position.") }
+        let launch = Process(); launch.executableURL = URL(fileURLWithPath: "/usr/bin/open"); launch.arguments = ["-a", "Mission Control"]
+        do { try launch.run(); launch.waitUntilExit() } catch { return CommandResult(success: false, output: "Could not open Mission Control.") }
+        guard launch.terminationStatus == 0 else { return CommandResult(success: false, output: "Could not open Mission Control.") }
+        defer { key(53) }
+        let bounds = CGRect(x: frame.x, y: frame.y, width: frame.w, height: frame.h)
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+            return CommandResult(success: false, output: "Dock is unavailable.")
+        }
+        let root = AXUIElementCreateApplication(dock.processIdentifier)
+        var matches: [[CGRect]] = []
+        for _ in 0..<16 {
+            Thread.sleep(forTimeInterval: 0.15)
+            matches = findLists(root).map { $0.sorted { $0.midX < $1.midX } }.filter { list in
+                list.count == identities.count && list.allSatisfy { bounds.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+            }
+            if matches.count == 1 { break }
+        }
+        guard matches.count == 1, let thumbnails = matches.first else {
+            return CommandResult(success: false, output: "Mission Control thumbnails could not be matched uniquely to Display \(display). No Space was moved.")
+        }
+        guard query(path, display) == identities else { return CommandResult(success: false, output: "Space order changed while Mission Control opened; no Space was moved.") }
+        let from = CGPoint(x: thumbnails[source].midX, y: thumbnails[source].midY)
+        let targetRect = thumbnails[target]
+        let to = CGPoint(x: after ? targetRect.maxX - 6 : targetRect.minX + 6, y: targetRect.midY)
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left) else {
+            return CommandResult(success: false, output: "Could not create drag events.")
+        }
+        down.post(tap: .cghidEventTap)
+        for step in 1...30 {
+            let t = CGFloat(step) / 30
+            let point = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+        up.post(tap: .cghidEventTap)
+        for _ in 0..<12 {
+            Thread.sleep(forTimeInterval: 0.2)
+            if query(path, display) == expected { return CommandResult(success: true, output: "Mission Control reorder verified on Display \(display).") }
+        }
+        return CommandResult(success: false, output: "Could not verify the requested Space order. Check Mission Control before retrying.")
+    }
+}
+
 @MainActor
 final class YabaiModel: ObservableObject {
     @Published var isRunning = false
@@ -2750,6 +2941,9 @@ final class YabaiModel: ObservableObject {
     @Published var settings = YabaiSettings()
     @Published var dataError: String?
     @Published var spaceReorderUnavailable = false
+    @Published var spaceReorderError: String?
+    @Published var isReorderingSpace = false
+    @Published var spaceFocusError: String?
     @Published var showOnboarding: Bool
     @Published var updateStatus: UpdateStatus = .idle
     @Published var shortcutStatus: String?
@@ -2763,6 +2957,7 @@ final class YabaiModel: ObservableObject {
     private let scriptingAdditionPath = "/Library/ScriptingAdditions/yabai.osax"
     let currentVersion: String
     private var refreshTask: Task<Void, Never>?
+    private var focusTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     private var serviceTask: Task<Void, Never>?
     private var globalShortcutMonitor: Any?
@@ -3129,7 +3324,7 @@ final class YabaiModel: ObservableObject {
             "shift + cmd - k : \(prefix) 'yabui://shortcut/warp-north'",
             "shift + cmd - l : \(prefix) 'yabui://shortcut/warp-east'",
             "alt - d : \(prefix) 'yabui://shortcut/zoom-parent'",
-            "alt - f : \(prefix) 'yabui://shortcut/zoom-fullscreen'",
+            "alt - f : \(prefix) 'yabui://shortcut/toggle-float'",
             "alt - e : \(prefix) 'yabui://shortcut/toggle-split'",
             "alt - t : \(prefix) 'yabui://shortcut/toggle-float'",
             "",
@@ -3495,9 +3690,59 @@ final class YabaiModel: ObservableObject {
         selectedSpaceIndex = index
     }
     func focusSpace(_ index: Int) {
+        guard let target = spaces.first(where: { $0.index == index }) else { return }
         selectSpace(index)
-        _ = command(["-m", "space", "--focus", "\(index)"])
-        refresh()
+        focusTask?.cancel()
+        spaceFocusError = nil
+        let path = yabaiPath
+        let display = target.display
+        // Only use windows yabai can actually focus; leave hidden and minimized windows alone.
+        let candidates = windows.filter {
+            $0.space == index && !$0.isMinimized && !$0.isHidden && !$0.isNativeFullscreen && $0.canMove
+        }.sorted { ($0.isOverlayWindow ? 1 : 0) < ($1.isOverlayWindow ? 1 : 0) }.map(\.id)
+        focusTask = Task { [weak self] in
+            guard let self else { return }
+            func isFocused() async -> Bool {
+                for attempt in 0..<8 {
+                    guard !Task.isCancelled else { return false }
+                    if attempt > 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
+                    let result = await Task.detached(priority: .userInitiated) {
+                        Self.executeSystem(path, ["-m", "query", "--spaces", "--space", "\(index)"])
+                    }.value
+                    if result.success, let data = result.output.data(using: .utf8),
+                       let space = try? JSONDecoder().decode(YabaiSpace.self, from: data),
+                       space.index == index, space.display == display, space.isFocused { return true }
+                }
+                return false
+            }
+            let initial = await Task.detached(priority: .userInitiated) {
+                Self.executeSystem(path, ["-m", "space", "--focus", "\(index)"])
+            }.value
+            guard !Task.isCancelled else { return }
+            var succeeded = await isFocused()
+            var method = "Space gesture"
+            if !succeeded {
+                for id in candidates.prefix(3) {
+                    guard !Task.isCancelled else { return }
+                    let attempt = await Task.detached(priority: .userInitiated) {
+                        Self.executeSystem(path, ["-m", "window", "--focus", "\(id)"])
+                    }.value
+                    let confirmed = attempt.success ? await isFocused() : false
+                    if confirmed {
+                        succeeded = true
+                        method = "Window focus fallback"
+                        break
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let message = succeeded ? method + " confirmed Space \(index) on Display \(display)." :
+                "Could not focus Space \(index). Use Mission Control to switch to it; the fallback needs a focusable window on that Space."
+            self.logs.insert(ActivityLog(command: "Focus Space \(index)", output: message + (initial.success || initial.output.isEmpty ? "" : " " + initial.output), success: succeeded), at: 0)
+            self.spaceFocusError = succeeded ? nil : message
+            self.refresh()
+            self.focusTask = nil
+        }
     }
     func focusDisplay(_ index: Int) { _ = command(["-m", "display", "\(index)", "--focus"]); refresh() }
 
@@ -3727,8 +3972,39 @@ final class YabaiModel: ObservableObject {
     }
 
     func dropSpace(_ source: Int, on target: Int, display: Int, after: Bool) {
-        guard source != target else { return }
+        guard source != target, !isReorderingSpace else { return }
         let sourceDisplay = spaces.first(where: { $0.index == source })?.display
+        if scriptingAdditionState != .loaded {
+            guard sourceDisplay == display else {
+                spaceReorderError = "Moving Spaces between displays requires the scripting addition."
+                return
+            }
+            let ordered = spaces.filter { $0.display == display }.sorted { $0.index < $1.index }
+            guard let sourcePos = ordered.firstIndex(where: { $0.index == source }),
+                  let targetPos = ordered.firstIndex(where: { $0.index == target }),
+                  let frame = displays.first(where: { $0.index == display })?.frame,
+                  ordered.allSatisfy({ !$0.uuid.isEmpty && $0.uuid != "<unknown>" }),
+                  Set(ordered.map(\.uuid)).count == ordered.count else {
+                spaceReorderError = "Cannot safely identify the Spaces or display. Refresh and try again."
+                return
+            }
+            let path = yabaiPath
+            let identities = ordered.map(\.uuid)
+            isReorderingSpace = true
+            spaceReorderError = nil
+            Task { [weak self] in
+                let result = await Task.detached(priority: .userInitiated) {
+                    MissionControlReorder.run(path: path, display: display, frame: frame,
+                                              identities: identities, source: sourcePos, target: targetPos, after: after)
+                }.value
+                guard let self else { return }
+                self.isReorderingSpace = false
+                self.spaceReorderError = result.success ? nil : result.output
+                self.logs.insert(ActivityLog(command: "Reorder Space \(source)", output: result.output, success: result.success), at: 0)
+                self.refresh()
+            }
+            return
+        }
         if sourceDisplay != display {
             let result = command(["-m", "space", "\(source)", "--display", "\(display)"])
             guard result.success else {
@@ -3853,9 +4129,9 @@ final class YabaiModel: ObservableObject {
         if option && !shift && !command {
             switch key {
             case "d": return "zoom-parent"
-            case "f": return "zoom-fullscreen"
+            case "f" where !modifiers.contains(.control) && !event.isARepeat: return "toggle-float"
             case "e": return "toggle-split"
-            case "t": return "toggle-float"
+            case "t" where !event.isARepeat: return "toggle-float"
             default: break
             }
         }
@@ -3908,7 +4184,8 @@ final class YabaiModel: ObservableObject {
         case "toggle-split":
             arguments = ["-m", "window", "--toggle", "split"]
         case "toggle-float":
-            arguments = ["-m", "window", "--toggle", "float"]
+            toggleFloating()
+            return
         case "balance-space":
             arguments = ["-m", "space", "--balance"]
         default:
@@ -3919,6 +4196,16 @@ final class YabaiModel: ObservableObject {
         }
 
         _ = command(arguments)
+        refresh()
+    }
+
+    func toggleFloating(windowID: Int? = nil) {
+        var arguments = ["-m", "window"]
+        if let windowID {
+            guard windows.first(where: { $0.id == windowID })?.canToggleFloating == true else { return }
+            arguments.append(String(windowID))
+        }
+        _ = command(arguments + ["--toggle", "float"])
         refresh()
     }
 

@@ -35,6 +35,8 @@ static void update_window_notifications(void)
 
 static void window_did_receive_focus(struct window_manager *wm, struct mouse_state *ms, struct window *window)
 {
+    window_manager_reconcile_finder_tiles(wm, window->application);
+
     struct window *focused_window = window_manager_find_window(wm, wm->focused_window_id);
     if (focused_window && focused_window != window && window_space(focused_window->id) == window_space(window->id)) {
         window_manager_set_window_opacity(wm, focused_window, g_window_manager.normal_window_opacity);
@@ -565,6 +567,8 @@ static EVENT_HANDLER(WINDOW_CREATED)
     struct window *window = window_manager_create_and_add_window(&g_space_manager, &g_window_manager, application, context, window_id, true);
     if (!window) return;
 
+    window_manager_reconcile_finder_tiles(&g_window_manager, application);
+
     int rule_len = buf_len(g_window_manager.rules);
     for (int i = 0; i < rule_len; ++i) {
         if (rule_check_flag(&g_window_manager.rules[i], RULE_ONE_SHOT_REMOVE)) {
@@ -937,6 +941,8 @@ static EVENT_HANDLER(WINDOW_TITLE_CHANGED)
     if (window->title) CFRelease(window->title);
 
     window->title = window_title(window);
+
+    window_manager_reconcile_finder_tiles(&g_window_manager, window->application);
 
     event_signal_push(SIGNAL_WINDOW_TITLE_CHANGED, window);
 }

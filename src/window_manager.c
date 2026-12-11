@@ -2537,6 +2537,38 @@ void window_manager_scratchpad_recover_windows(void)
     }
 }
 
+// Finder can keep an AX window alive after its WindowServer entry leaves
+// a Space (for example, during a tab change). A destroy event alone cannot
+// remove the old tile. Check Finder's tracked tiles against Space membership.
+static void window_manager_reconcile_finder_tiles(struct window_manager *wm, struct application *application)
+{
+    if (!string_equals(application->name, "Finder") || mission_control_is_active()) return;
+
+    table_for (struct window *window, wm->window, {
+        if (window->application != application) continue;
+
+        struct view *view = window_manager_find_managed_window(wm, window);
+        if (!view || !space_is_user(view->sid)) continue;
+
+        int count = -1;
+        uint32_t *members = space_window_list(view->sid, &count, true);
+        if (count < 0) continue;
+
+        bool found = false;
+        for (int i = 0; i < count; ++i) {
+            if (members[i] != window->id) continue;
+            found = true;
+            break;
+        }
+        if (found) continue;
+
+        debug("%s: removing stale Finder tile %d from %lld\n", __FUNCTION__, window->id, view->sid);
+        space_manager_untile_window(view, window);
+        window_manager_remove_managed_window(wm, window->id);
+        window_manager_purify_window(wm, window);
+    })
+}
+
 static void window_manager_validate_windows_on_space(struct window_manager *wm, struct view *view, uint32_t *window_list, int window_count)
 {
     int view_window_count;
